@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""按远程地址选择 Git 身份。"""
+import argparse
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HOME = Path.home()
+ROOT = HOME / ".config/gitme"
+RULES = ROOT / "rules.gitconfig"
+HOSTS = {"github": "github.com", "gitee": "gitee.com"}
+
+
+def git(*args, optional=False):
+    p = subprocess.run(["git", *map(str, args)], text=True, capture_output=True)
+    if optional and p.returncode == 1 and not p.stderr:
+        return ""
+    if p.returncode:
+        raise ValueError(p.stderr.strip() or "Git 命令失败")
+    return p.stdout.rstrip("\n")
+
+
+def profile(site):
+    return ROOT / (site + ".gitconfig")
+
+
+def patterns(site):
+    host = HOSTS[site]
+    for prefix in ("https://", "https://*@", "ssh://", "ssh://*@"):
+        for port in ("", ":*"):
+            yield prefix + host + port + "/**"
+    yield "git@" + host + ":*/**"
+    yield host + ":*/**"
+
+
+def write_config(path, entries):
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        for key, value in entries:
+            git("config", "--file", tmp, "--add", key, value)
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def ssh_key(site, key, manual=True):
+    path = ROOT / (site + ".ssh")
+    if key == "off":
+        if path.exists():
+            path.unlink()
+        return
+    key = Path(key).expanduser().resolve()
+    if not key.is_file() or key.suffix == ".pub" or any(c in str(key) for c in '\n\r"%$\\'):
+        raise ValueError("请指定有效的私钥文件路径")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, delete=False) as f:
+        f.write(f'Host {HOSTS[site]}\n    IdentityFile "{key}"\n    IdentitiesOnly yes\n')
+    Path(f.name).replace(path)
+    if not manual:
+        return
+    print("请在 ~/.ssh/config 顶部加入以下两行（仅需一次）")
+    print("Include ~/.config/gitme/*.ssh\nHost *")
+
+
+SSH_DIR = HOME / ".ssh"
+PAGES = {"github": "https://github.com/settings/keys",
+         "gitee": "https://gitee.com/profile/sshkeys"}
+
+
+def install_include():
+    config = SSH_DIR / "config"
+    include = f'Include "{ROOT}/*.ssh"'
+    if config.is_symlink():
+        raise ValueError("SSH 配置为符号链接，请手动在目标文件顶部添加 " + include + " 和下一行 Host *")
+    original = config.read_bytes() if config.exists() else b""
+    first = original.splitlines()[:1]
+    if first in ([include.encode()], [b"Include ~/.config/gitme/*.ssh"]):
+        return
+    if original:
+        with tempfile.NamedTemporaryFile(dir=SSH_DIR, prefix="config.gitme-backup-", delete=False) as backup:
+            backup.write(original)
+        print("原配置备份", backup.name)
+    with tempfile.NamedTemporaryFile(dir=SSH_DIR, delete=False) as f:
+        f.write((include + "\nHost *\n").encode() + original)
+    Path(f.name).replace(config)
+
+
+def probe(site, key=None):
+    # The platforms greet authenticated users even when shell access exits 1.
+    cmd = ["ssh", "-T", "-S", "none", "-o", "ConnectTimeout=10",
+           "-o", "PreferredAuthentications=publickey", "-o", "StrictHostKeyChecking=ask"]
+    if key:
+        cmd.extend(["-o", "IdentitiesOnly=yes", "-i", str(key)])
+    result = subprocess.run(cmd + ["git@" + HOSTS[site]], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).strip()
+    match = re.search(r"^Hi (.+?)!\s+You.ve successfully authenticated", output, re.M | re.I)
+    # Gitee can close the shell with a nonzero status after authentication.
+    # The handle in parentheses is authoritative, even if the display name differs.
+    if site == "gitee":
+        greeting = re.search(
+            r"^Hi [^\r\n]*\(@([\w.-]+)\)(?:\*\*)?!\s+You've successfully authenticated, "
+            r"but GITEE\.COM does not provide shell access\.",
+            output, re.M | re.I)
+        if greeting:
+            return greeting.group(1)
+    if match and result.returncode in (0, 1):
+        return match.group(1)
+    if "Permission denied (publickey" in output:
+        return None
+    raise ValueError("无法确认登录，请检查连接或主机指纹。\n" + output)
+
+
+def authorize(site, public, login):
+    page = PAGES[site]
+    print("请确认网页登录账号为", login)
+    copied = False
+    if sys.platform == "darwin":
+        try:
+            copied = subprocess.run(["pbcopy"], input=public, text=True).returncode == 0
+            if copied:
+                print("✓ 公钥已复制到剪贴板")
+            if subprocess.run(["open", page]).returncode == 0:
+                print("✓ 已请求打开公钥设置页面")
+        except OSError:
+            pass
+    if not copied:
+        print("请复制以下公钥：\n" + public)
+    print(page)
+    input("添加 SSH 公钥，标题可填 gitMe，粘贴公钥并保存后按回车继续 > ")
+
+
+def wizard(site):
+    host = HOSTS[site]
+    login = git("config", "--file", profile(site), "--get",
+                f"credential.https://{host}.username", optional=True)
+    if not login:
+        raise ValueError("请先运行 gitme setup " + site)
+    print(f"\n正在检查 {host} 的登录权限（{login}）…", flush=True)
+    current = probe(site)
+    if current and current.casefold() == login.casefold():
+        print("✓ 已登录", current, "，保留现有配置")
+        return
+    if current:
+        print("当前登录账号为", current, "，将尝试专属密钥")
+    SSH_DIR.mkdir(mode=0o700, exist_ok=True)
+    key = SSH_DIR / ("gitme_" + site)
+    pub = Path(str(key) + ".pub")
+    if key.is_symlink() or pub.is_symlink() or (pub.exists() and not key.exists()):
+        raise ValueError("密钥路径异常，未覆盖 " + str(key))
+    created = not key.exists()
+    if created:
+        print("正在创建专属密钥。请为私钥设置保护口令，输入时屏幕不会显示字符。", flush=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-C", "gitme-" + site, "-f", key], check=True)
+        print("✓ 已创建专属密钥")
+        account = None
+    else:
+        account = probe(site, key)
+    if not account:
+        if created:
+            public = pub.read_text().strip()
+            if not public.startswith("ssh-ed25519 ") or "\n" in public:
+                raise ValueError("公钥格式异常")
+        else:
+            public = subprocess.check_output(["ssh-keygen", "-y", "-f", key], text=True).strip()
+        authorize(site, public, login)
+        account = probe(site, key)
+    if not account or account.casefold() != login.casefold():
+        raise ValueError(f"期望账号 {login}，实际为 {account or '未登录'}。请检查公钥和平台用户名，未切换 SSH 配置。")
+    install_include()
+    ssh_key(site, str(key), manual=False)
+    if (probe(site) or "").casefold() != login.casefold():
+        raise ValueError("专属密钥已通过验证，但默认连接账号不符，请检查 ~/.ssh/config 的其他规则。")
+    print("✓ SSH 登录验证成功", host, login)
+
+
+def configure_ssh(sites):
+    failed = []
+    for site in sites:
+        try:
+            wizard(site)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"{site} 配置未完成：{exc}", file=sys.stderr)
+            failed.append("gitme ssh " + site)
+    if failed:
+        sys.exit("可单独重试 " + " 或 ".join(failed))
+    print("已有 HTTPS 仓库仍使用 HTTPS。")
+
+
+def required(label, email=False):
+    while True:
+        value = input(label + " > ").strip()
+        if not value:
+            print("此项不能为空，请重新输入。")
+            continue
+        if any(c in value for c in "<>"):
+            print("请去掉尖括号。")
+            continue
+        if email:
+            local, _, domain = value.partition("@")
+            if not local or not domain or "@" in domain or any(c.isspace() for c in value):
+                print("请填写完整邮箱，例如 name@example.com。")
+                continue
+        return value
+
+
+def setup(site):
+    name = required("提交显示名")
+    email = required(f"{HOSTS[site]} 已验证邮箱或隐私邮箱（例如 name@example.com）", email=True)
+    login = required("平台登录用户名（用于核对 SSH 账号和 HTTPS 登录）")
+    write_config(profile(site), [
+        ("user.name", name), ("user.email", email),
+        ("credential.https://" + HOSTS[site] + ".username", login),
+        ("gitme.platform", site)])
+    print("已保存", profile(site))
+
+
+def conditions(site, target):
+    return [("includeIf.hasconfig:remote.*.url:" + p + ".path", target)
+            for p in patterns(site)]
+
+
+def enable():
+    if not all(profile(s).exists() for s in HOSTS):
+        raise ValueError("请先运行 gitme setup")
+    # A second condition inside the GitHub match detects dual-host repos.
+    guard = ROOT / "choose.gitconfig"
+    check = ROOT / "check.gitconfig"
+    write_config(guard, [("user.name", ""), ("user.email", ""), ("gitme.platform", "mixed")])
+    write_config(check, conditions("gitee", guard))
+    entries = []
+    for site in HOSTS:
+        entries.extend(conditions(site, profile(site)))
+    # Git groups repeated sections, so keep the guard in a final include.
+    final = ROOT / "final.gitconfig"
+    write_config(final, conditions("github", check))
+    write_config(RULES, entries + [("include.path", final)])
+    paths = git("config", "--global", "--get-all", "include.path", optional=True)
+    if str(RULES) not in paths.splitlines():
+        git("config", "--global", "--add", "include.path", RULES)
+    print("自动切换已开启")
+
+
+def remove(scope, path):
+    paths = git("config", scope, "--get-all", "include.path", optional=True)
+    if str(path) in paths.splitlines():
+        git("config", scope, "--fixed-value", "--unset-all", "include.path", path)
+
+
+def use(site):
+    if site != "auto" and not profile(site).exists():
+        raise ValueError("请先配置 " + site)
+    for s in HOSTS:
+        remove("--local", profile(s))
+    if site != "auto":
+        git("config", "--local", "--add", "include.path", profile(site))
+    status()
+
+
+def status():
+    git("rev-parse", "--git-dir")
+    site = git("config", "--get", "gitme.platform", optional=True)
+    print("匹配规则", site or "无，使用已有配置")
+    for key in ("user.name", "user.email"):
+        print(key, git("config", "--show-origin", "--get", key, optional=True) or "未设置")
+    if site == "mixed":
+        print("双平台仓库，请用 gitme use github 或 gitme use gitee 指定署名")
+    for role in ("AUTHOR", "COMMITTER"):
+        ident = git("var", "GIT_" + role + "_IDENT")
+        print(role, ident.rsplit(" ", 2)[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="cmd")
+    setup_cmd = commands.add_parser("setup", help="配置署名和 SSH 登录")
+    setup_cmd.add_argument("--no-ssh", action="store_true", help="仅配置署名和 HTTPS 用户名")
+    setup_cmd.add_argument("site", nargs="?", choices=list(HOSTS))
+    commands.add_parser("use", help="指定当前仓库身份或恢复自动匹配").add_argument("site", choices=[*HOSTS, "auto"])
+    ssh = commands.add_parser("ssh", help="生成按主机选择 SSH 私钥的配置")
+    ssh.add_argument("site", nargs="?", choices=list(HOSTS))
+    ssh.add_argument("key", nargs="?", help="私钥路径，off 移除配置")
+    commands.add_parser("status", help="检查当前仓库实际署名")
+    commands.add_parser("enable", help="开启全局自动匹配")
+    commands.add_parser("disable", help="关闭全局自动匹配")
+    args = parser.parse_args()
+    if args.cmd == "setup":
+        for site in ([args.site] if args.site else HOSTS):
+            print(HOSTS[site])
+            setup(site)
+        if sys.stdin.isatty() and not args.no_ssh:
+            configure_ssh([args.site] if args.site else HOSTS)
+    elif args.cmd == "ssh":
+        if args.key:
+            ssh_key(args.site, args.key)
+        else:
+            configure_ssh([args.site] if args.site else HOSTS)
+    elif args.cmd == "enable":
+        enable()
+    elif args.cmd == "disable":
+        remove("--global", RULES)
+        print("自动切换已关闭")
+    elif args.cmd == "use":
+        use(args.site)
+    else:
+        status()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (subprocess.CalledProcessError, ValueError, OSError, EOFError, KeyboardInterrupt) as exc:
+        sys.exit(str(exc) or "操作已取消")

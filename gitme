@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """按远程地址选择 Git 身份。"""
 import argparse
+import os
+import shlex
 import re
 from pathlib import Path
 import subprocess
@@ -275,7 +277,119 @@ def status():
         print(role, ident.rsplit(" ", 2)[0])
 
 
+EVENTS = ("pre-commit", "pre-push", "post-checkout", "post-merge")
+
+
+def hook_dir():
+    if git("config", "--get-all", "core.hooksPath", optional=True):
+        return None
+    directory = Path(git("rev-parse", "--git-common-dir")) / "hooks"
+    if directory.is_symlink():
+        raise ValueError("hooks 目录为符号链接，未修改共享目录")
+    return directory
+
+
+def hooks(action):
+    directory = hook_dir()
+    if directory is None:
+        print("已有 core.hooksPath，保留现有 Hook 管理器，跳过安装。")
+        return
+    if action == "install":
+        directory.mkdir(exist_ok=True)
+    for event in EVENTS:
+        path = directory / event
+        script = ('#!/bin/sh\n# gitMe v1\nexec ' + shlex.quote(str(Path(__file__).resolve()))
+                  + ' _hook ' + event + ' "$@"\n').encode()
+        if path.is_symlink() or (path.exists() and
+                (not path.is_file() or path.read_bytes() != script)):
+            print(event, "已有其他脚本，保留原样")
+        elif action == "uninstall":
+            if path.exists():
+                path.unlink()
+                print(event, "已移除")
+        elif action == "install":
+            if not path.exists():
+                with path.open("xb") as f:
+                    f.write(script)
+            path.chmod(0o755)
+            print(event, "已启用")
+        else:
+            print(event, "已启用" if os.access(path, os.X_OK) else "未启用")
+
+
+def platform(url):
+    for site, host in HOSTS.items():
+        if re.match(r"^(?:(?:https|ssh)://(?:[^/]*@)?" + re.escape(host)
+                    + r"(?::[0-9]+)?/|(?:git@)?" + re.escape(host) + r":)", url):
+            return site
+
+
+def identity(site):
+    return tuple(git("config", "--file", profile(site), "--get", "user." + field)
+                 for field in ("name", "email"))
+
+
+def validate(event, args=(), fix=False):
+    urls = git("config", "--get-regexp", r"^remote\..*\.url$", optional=True)
+    sites = {platform(row.partition(" ")[2]) for row in urls.splitlines()} - {None}
+    pinned = git("config", "--local", "--get-all", "include.path", optional=True).splitlines()
+    site = next((s for s in HOSTS if str(profile(s)) in pinned), None)
+    if not site and not git("config", "--get", "gitme.platform", optional=True):
+        if event == "doctor" and sites:
+            raise ValueError("没有生效的 gitMe 规则，请检查 gitme enable 和远程地址")
+        return
+    if not site and len(sites) > 1:
+        raise ValueError("双平台仓库，请运行 gitme use github 或 gitme use gitee")
+    if not site and not sites:
+        return
+    site = site or next(iter(sites))
+    if event == "pre-push":
+        target = platform(args[1])
+        if target and target != site and len(sites) < 2:
+            raise ValueError(f"推送目标为 {target}，当前署名为 {site}，请核对 git remote -v")
+    expected = identity(site)
+    keys = ("user.name", "user.email")
+    if fix:
+        other = next(s for s in HOSTS if s != site)
+        if profile(other).exists():
+            previous = identity(other)
+            local = tuple(git("config", "--local", "--get-all", k, optional=True) for k in keys)
+            # Only remove a complete, known stale pair when the fallback is correct.
+            inherited = git("config", "--get-all", "gitme.platform", optional=True).splitlines()
+            if local == previous and local != expected and inherited[-1:] == [site]:
+                for k, old in zip(keys, previous):
+                    git("config", "--local", "--fixed-value", "--unset", k, old)
+                print("gitMe 已移除旧账号的本地署名覆盖。")
+                if event == "pre-commit":
+                    raise ValueError("Git 已读取旧身份，本次提交已停止，请重新提交。")
+    roles = ["COMMITTER"]
+    if event in ("pre-commit", "doctor"):
+        roles.append("AUTHOR")
+    for role in roles:
+        actual = git("var", "GIT_" + role + "_IDENT").rsplit(" ", 2)[0]
+        if actual != f"{expected[0]} <{expected[1]}>":
+            raise ValueError(f"{role} 与 {site} 署名不符（{actual}），请用 gitme status 检查来源。")
+
+
+def doctor(fix):
+    if fix:
+        hooks("install")
+    else:
+        hooks("status")
+    validate("doctor", fix=fix)
+    status()
+
+
 def main():
+    if sys.argv[1:2] == ["_hook"] and sys.argv[2:3] and sys.argv[2] in EVENTS:
+        event = sys.argv[2]
+        try:
+            validate(event, sys.argv[3:], fix=event != "pre-push")
+        except (OSError, ValueError) as exc:
+            if not event.startswith("post-"):
+                raise
+            print("gitMe", exc, file=sys.stderr)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="cmd")
     setup_cmd = commands.add_parser("setup", help="配置署名和 SSH 登录")
@@ -288,7 +402,13 @@ def main():
     commands.add_parser("status", help="检查当前仓库实际署名")
     commands.add_parser("enable", help="开启全局自动匹配")
     commands.add_parser("disable", help="关闭全局自动匹配")
+    commands.add_parser("hooks", help="管理当前仓库检查").add_argument("action", choices=["install", "uninstall", "status"])
+    commands.add_parser("doctor", help="检查当前仓库").add_argument("--fix", action="store_true")
     args = parser.parse_args()
+    if args.cmd == "hooks":
+        return hooks(args.action)
+    if args.cmd == "doctor":
+        return doctor(args.fix)
     if args.cmd == "setup":
         for site in ([args.site] if args.site else HOSTS):
             print(HOSTS[site])

@@ -113,3 +113,47 @@ export DISPLAY_NAME='其他昵称'
 export DISPLAY_NAME=demo-user ACCOUNT=other
 if "$tool" ssh gitee >log 2>&1; then exit 1; fi
 grep '实际为 other' log
+
+# Repository-scoped hooks; no network calls.
+"$tool" enable
+mkdir -p .git/hooks
+printf '#!/bin/sh\nexit 23\n' > .git/hooks/post-merge
+chmod +x .git/hooks/post-merge
+"$tool" doctor --fix
+"$tool" hooks install
+git commit --allow-empty -qm checked
+git config user.name 'Gitee Name'
+git config user.email g@example.org
+if git commit --allow-empty -qm stale >log 2>&1; then exit 1; fi
+grep '重新提交' log
+check 'Hub Name'
+git commit --allow-empty -qm repaired
+git config user.email unknown@example.org
+if git commit --allow-empty -qm unknown >log 2>&1; then exit 1; fi
+test "$(git config --local user.email)" = unknown@example.org
+git config --unset user.email
+if .git/hooks/pre-push origin git@gitee.com:demo/app.git </dev/null; then exit 1; fi
+.git/hooks/pre-push origin git@github.com:demo/app.git </dev/null
+"$tool" hooks uninstall
+test ! -e .git/hooks/pre-commit
+grep 'exit 23' .git/hooks/post-merge
+printf '#!/bin/sh\nexit 1\n' > .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+"$tool" hooks install
+if git commit --allow-empty -qm blocked; then exit 1; fi
+"$tool" hooks uninstall
+grep 'exit 1' .git/hooks/pre-commit
+git config core.hooksPath .husky
+"$tool" hooks install
+test ! -e .husky
+test ! -e .git/hooks/pre-push
+git config --unset core.hooksPath
+"$tool" hooks install
+git remote add mirror git@gitee.com:demo/app.git
+"$tool" use github
+.git/hooks/pre-push mirror git@gitee.com:demo/app.git </dev/null
+git remote remove mirror
+"$tool" use auto
+"$tool" disable
+.git/hooks/pre-push mirror git@gitee.com:demo/app.git </dev/null
+"$tool" hooks uninstall
